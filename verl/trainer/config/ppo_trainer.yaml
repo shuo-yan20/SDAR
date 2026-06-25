@@ -265,6 +265,7 @@ trainer:
   logger: [ 'console', 'wandb' ]
   log_val_generations: 0
   rollout_data_dir: null # directory for logging the rollout data, no dump if null
+  episode_rollout_data_dir: null # directory for logging complete episode rollouts, no dump if null
   validation_data_dir: null # directory for logging the validation data, no dump if null
   nnodes: 1
   n_gpus_per_node: 8

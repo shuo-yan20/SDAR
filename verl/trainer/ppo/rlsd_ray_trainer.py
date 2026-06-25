@@ -382,6 +382,15 @@ class RLSDRayTrainer(RayPPOTrainer):
                                 dump_path=rollout_data_dir,
                             )
 
+                    episode_rollout_data_dir = self.config.trainer.get("episode_rollout_data_dir", None)
+                    if episode_rollout_data_dir:
+                        with _timer("dump_episode_rollouts", timing_raw):
+                            self._dump_episode_rollouts(
+                                batch=batch,
+                                reward_extra_infos_dict=reward_extra_infos_dict,
+                                dump_path=episode_rollout_data_dir,
+                            )
+
                     test_start_step = self.config.trainer.get("test_start_step", 0)
                     if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and (is_last_step or (self.global_steps >= test_start_step and self.global_steps % self.config.trainer.test_freq == 0)):
                         with _timer("testing", timing_raw):

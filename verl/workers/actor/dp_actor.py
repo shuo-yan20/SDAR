@@ -326,8 +326,17 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("loss_mask")
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
-        if self.config.get("use_sdl_loss", False) or self.config.get("use_sdar_loss", False):
+        if (
+            self.config.get("use_sdl_loss", False)
+            or self.config.get("use_sdar_loss", False)
+            or self.config.get("use_bcg_opd_loss", False)
+            or self.config.get("use_hssd_loss", False)
+        ):
             select_keys.append("teacher_log_probs")
+        if self.config.get("use_hssd_loss", False):
+            select_keys.append("hssd_loss_mask")
+        if self.config.get("use_bcg_opd_loss", False):
+            select_keys.extend(["bcg_opd_weights", "bcg_opd_norm_mask"])
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -443,6 +452,22 @@ class DataParallelPPOActor(BasePPOActor):
                         metrics["actor/sdl_loss"] = sdl_loss.detach().item()
                         metrics["actor/sdl_coef"] = sdl_coef
 
+                    if self.config.get("use_hssd_loss", False):
+                        from verl.trainer.ppo.skillsd_utils import compute_sdl_loss
+                        teacher_log_probs = data["teacher_log_probs"]
+                        hssd_loss_mask = data["hssd_loss_mask"]
+                        hssd_loss = compute_sdl_loss(
+                            student_log_probs=log_prob,
+                            teacher_log_probs=teacher_log_probs,
+                            old_log_probs=old_log_prob,
+                            response_mask=response_mask * hssd_loss_mask,
+                            loss_agg_mode=loss_agg_mode,
+                        )
+                        hssd_coef = self.config.get("hssd_loss_coef", 0.001)
+                        policy_loss = policy_loss + hssd_loss * hssd_coef
+                        metrics["actor/hssd_loss"] = hssd_loss.detach().item()
+                        metrics["actor/hssd_coef"] = hssd_coef
+
                     if self.config.get("use_sdar_loss", False):
                         from verl.trainer.ppo.sdar_utils import compute_sdar_loss
                         teacher_log_probs = data["teacher_log_probs"]
@@ -457,6 +482,23 @@ class DataParallelPPOActor(BasePPOActor):
                         policy_loss = policy_loss + sdar_loss * sdar_coef
                         metrics.update(sdar_metrics)
                         metrics["sdar/coef"] = sdar_coef
+
+                    if self.config.get("use_bcg_opd_loss", False):
+                        from verl.trainer.ppo.bcg_opd_utils import compute_bcg_opd_loss
+                        teacher_log_probs = data["teacher_log_probs"]
+                        bcg_opd_weights = data["bcg_opd_weights"]
+                        bcg_opd_norm_mask = data["bcg_opd_norm_mask"]
+                        bcg_opd_loss, bcg_opd_metrics = compute_bcg_opd_loss(
+                            student_log_probs=log_prob,
+                            teacher_log_probs=teacher_log_probs,
+                            opd_weights=bcg_opd_weights,
+                            opd_norm_mask=bcg_opd_norm_mask,
+                            eps=self.config.bcg_opd_eps,
+                        )
+                        bcg_opd_coef = self.config.bcg_opd_loss_coef
+                        policy_loss = policy_loss + bcg_opd_loss * bcg_opd_coef
+                        metrics.update(bcg_opd_metrics)
+                        metrics["bcg_opd/coef"] = bcg_opd_coef
 
 
                     if self.config.use_dynamic_bsz:

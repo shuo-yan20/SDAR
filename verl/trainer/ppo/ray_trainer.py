@@ -662,6 +662,106 @@ class RayPPOTrainer:
 
         print(f"Dumped generations to {filename}")
 
+    def _json_safe_value(self, value):
+        """Convert scalar-ish values from torch/numpy containers to JSON-safe values."""
+        if isinstance(value, torch.Tensor):
+            value = value.detach().cpu()
+            if value.numel() == 1:
+                return value.item()
+            return value.tolist()
+        if isinstance(value, np.ndarray):
+            if value.ndim == 0:
+                return self._json_safe_value(value.item())
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        return str(value)
+
+    def _batch_non_tensor_value(self, batch, key, idx, default=None):
+        values = batch.non_tensor_batch.get(key)
+        if values is None:
+            return default
+        return self._json_safe_value(values[idx])
+
+    def _dump_episode_rollouts(self, batch, reward_extra_infos_dict, dump_path):
+        """Dump complete episodes as JSONL, deduplicating copied rollout rows."""
+        if "traj_uid" not in batch.non_tensor_batch:
+            print("Skip episode rollout dump: missing traj_uid")
+            return
+
+        os.makedirs(dump_path, exist_ok=True)
+        filename = os.path.join(dump_path, f"{self.global_steps}.jsonl")
+
+        n = len(batch)
+        prompts = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
+        outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
+        scores = None
+        if "token_level_scores" in batch.batch:
+            scores = batch.batch["token_level_scores"].sum(-1).detach().cpu().tolist()
+
+        traj_uids = batch.non_tensor_batch["traj_uid"]
+        turn_steps = batch.non_tensor_batch.get("turn_step", np.arange(n, dtype=object))
+        episodes = {}
+        seen_turns = defaultdict(set)
+
+        for i in range(n):
+            traj_uid = str(self._json_safe_value(traj_uids[i]))
+            turn_step = self._json_safe_value(turn_steps[i])
+            turn_key = turn_step if turn_step is not None else i
+
+            if turn_key in seen_turns[traj_uid]:
+                continue
+            seen_turns[traj_uid].add(turn_key)
+
+            if traj_uid not in episodes:
+                episodes[traj_uid] = {
+                    "step": self.global_steps,
+                    "traj_uid": traj_uid,
+                    "uid": self._batch_non_tensor_value(batch, "uid", i),
+                    "data_source": self._batch_non_tensor_value(batch, "data_source", i),
+                    "episode_reward": self._batch_non_tensor_value(batch, "episode_rewards", i),
+                    "episode_length": self._batch_non_tensor_value(batch, "episode_lengths", i),
+                    "tool_callings": self._batch_non_tensor_value(batch, "tool_callings", i),
+                    "turns": [],
+                }
+
+            turn = {
+                "turn_step": turn_step,
+                "input": prompts[i],
+                "output": outputs[i],
+                "reward": self._batch_non_tensor_value(batch, "rewards", i),
+                "is_action_valid": self._batch_non_tensor_value(batch, "is_action_valid", i),
+            }
+            if scores is not None:
+                turn["score"] = self._json_safe_value(scores[i])
+
+            reward_extra_info = {}
+            for key, values in reward_extra_infos_dict.items():
+                if len(values) == n:
+                    reward_extra_info[key] = self._json_safe_value(values[i])
+            if reward_extra_info:
+                turn["reward_extra_info"] = reward_extra_info
+
+            episodes[traj_uid]["turns"].append(turn)
+
+        def turn_sort_key(turn):
+            value = turn.get("turn_step")
+            if isinstance(value, (int, float)):
+                return value
+            return 0
+
+        with open(filename, "w") as f:
+            for episode in episodes.values():
+                episode["turns"].sort(key=turn_sort_key)
+                episode["num_turns"] = len(episode["turns"])
+                f.write(json.dumps(episode, ensure_ascii=False) + "\n")
+
+        print(f"Dumped episode rollouts to {filename} ({len(episodes)} episodes)")
+
     def _maybe_log_val_generations(self, inputs, outputs, scores):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""
 
@@ -813,7 +913,11 @@ class RayPPOTrainer:
 
         metric_dict = {}
         for data_source, rewards in data_source_reward.items():
-            metric_dict[f'val/{data_source}/test_score'] = np.mean(rewards)
+            score = float(np.mean(rewards))
+            metric_dict[f'val/{data_source}/test_score'] = score
+
+        if reward_tensor.numel() > 0:
+            metric_dict['val/test_score/sample_mean'] = reward_tensor.mean().item()
 
         for data_source, tool_calls in data_source_tool_calling.items():
             metric_dict[f'val/{data_source}/tool_call_count/mean'] = np.mean(tool_calls)
@@ -822,6 +926,13 @@ class RayPPOTrainer:
 
         for k, v in success_rate.items():
             metric_dict[f'val/{k}'] = v
+
+        task_success_rates = [
+            v for k, v in success_rate.items()
+            if k != 'success_rate' and k.endswith('_success_rate')
+        ]
+        if task_success_rates:
+            metric_dict['val/success_rate_task_macro'] = float(np.mean(task_success_rates))
 
         return metric_dict
 
@@ -1265,6 +1376,15 @@ class RayPPOTrainer:
                                 scores=scores,
                                 reward_extra_infos_dict=reward_extra_infos_dict,
                                 dump_path=rollout_data_dir,
+                            )
+
+                    episode_rollout_data_dir = self.config.trainer.get("episode_rollout_data_dir", None)
+                    if episode_rollout_data_dir:
+                        with _timer("dump_episode_rollouts", timing_raw):
+                            self._dump_episode_rollouts(
+                                batch=batch,
+                                reward_extra_infos_dict=reward_extra_infos_dict,
+                                dump_path=episode_rollout_data_dir,
                             )
 
                     # validate

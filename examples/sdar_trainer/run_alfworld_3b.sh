@@ -11,10 +11,13 @@ skill_all=false
 train_data_size=16
 val_data_size=128
 group_size=8
-experiment_name="sdar_qwen2.5_3b_coef${sdar_coef}_beta${gate_beta}_skillall${skill_all}"
-export ALFWORLD_DATA=$HOME/data/alfworld
+experiment_name="sdar_qwen2.5_3b_coef${sdar_coef}_beta${gate_beta}_skillall${skill_all}_exp2"
+# export ALFWORLD_DATA=/root/.cache/alfworld
 
-export WANDB_API_KEY=your_key_here
+# export WANDB_API_KEY=your_key_here
+export WANDB_MODE=offline
+
+export CUDA_VISIBLE_DEVICES=2,3,4,5
 
 python3 -m examples.data_preprocess.prepare \
     --mode 'text' \
@@ -32,7 +35,7 @@ python3 -m verl.trainer.main_sdar \
     data.filter_overlong_prompts=True \
     data.truncation='error' \
     data.return_raw_chat=True \
-    actor_rollout_ref.model.path=Qwen/Qwen2.5-3B-Instruct \
+    actor_rollout_ref.model.path=/data/models/Qwen/Qwen2.5-3B-Instruct \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.ppo_mini_batch_size=256 \
@@ -44,7 +47,7 @@ python3 -m verl.trainer.main_sdar \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=32 \
-    actor_rollout_ref.rollout.tensor_model_parallel_size=2 \
+    actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
     actor_rollout_ref.rollout.name=$ENGINE \
     actor_rollout_ref.rollout.gpu_memory_utilization=0.6 \
     actor_rollout_ref.rollout.enable_chunked_prefill=False \
@@ -68,9 +71,11 @@ python3 -m verl.trainer.main_sdar \
     env.resources_per_worker.num_cpus=$num_cpus_per_env_worker \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \
-    trainer.project_name='verl_agent_alfworld' \
+    trainer.project_name='sdar_alfworld' \
     trainer.experiment_name=$experiment_name \
-    trainer.n_gpus_per_node=8 \
+    trainer.rollout_data_dir=outputs/rollouts/$experiment_name \
+    trainer.episode_rollout_data_dir=outputs/episode_rollouts/$experiment_name \
+    trainer.n_gpus_per_node=4 \
     trainer.ray_wait_register_center_timeout=600 \
     trainer.nnodes=1 \
     trainer.save_freq=-1 \

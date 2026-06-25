@@ -138,6 +138,7 @@ class ActorRolloutRefWorker(Worker):
 
         self._is_offload_param = False
         self._is_offload_optimizer = False
+        self._rollout_generation_session_depth = 0
         if self._is_actor:
             self._is_offload_param = self.config.actor.fsdp_config.get("param_offload", False)
             self._is_offload_optimizer = self.config.actor.fsdp_config.get("optimizer_offload", False)
@@ -597,6 +598,26 @@ class ActorRolloutRefWorker(Worker):
                 checkpoint_contents=self.config.actor.checkpoint.contents,
             )
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def start_rollout_generation_session(self):
+        assert self._is_rollout
+        if self._rollout_generation_session_depth == 0:
+            self.rollout_sharding_manager.__enter__()
+            log_gpu_memory_usage("After starting rollout generation session", logger=logger)
+        self._rollout_generation_session_depth += 1
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def stop_rollout_generation_session(self):
+        assert self._is_rollout
+        if self._rollout_generation_session_depth == 0:
+            return
+        self._rollout_generation_session_depth -= 1
+        if self._rollout_generation_session_depth == 0:
+            try:
+                self.rollout_sharding_manager.__exit__(None, None, None)
+            finally:
+                get_torch_device().empty_cache()
+
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_actor(self, data: DataProto):
         # Support all hardwares
@@ -652,20 +673,34 @@ class ActorRolloutRefWorker(Worker):
             "pad_token_id": self.generation_config.pad_token_id if self.generation_config is not None else self.tokenizer.pad_token_id,
         }
         prompts.meta_info.update(meta_info)
-        with self.rollout_sharding_manager:
-            log_gpu_memory_usage("After entering rollout sharding manager", logger=logger)
+        sampling_params = prompts.meta_info.get("sampling_params", {})
+        if sampling_params is None:
+            sampling_params = {}
+        if not isinstance(sampling_params, dict):
+            raise TypeError(f"sampling_params must be a dict, got {type(sampling_params)}")
 
+        if self._rollout_generation_session_depth > 0:
+            log_gpu_memory_usage("During active rollout generation session", logger=logger)
             prompts = self.rollout_sharding_manager.preprocess_data(prompts)
-            output = self.rollout.generate_sequences(prompts=prompts)
-            
+            output = self.rollout.generate_sequences(prompts=prompts, **sampling_params)
             log_gpu_memory_usage("After rollout generation", logger=logger)
-
             output = self.rollout_sharding_manager.postprocess_data(output)
+        else:
+            with self.rollout_sharding_manager:
+                log_gpu_memory_usage("After entering rollout sharding manager", logger=logger)
+
+                prompts = self.rollout_sharding_manager.preprocess_data(prompts)
+                output = self.rollout.generate_sequences(prompts=prompts, **sampling_params)
+
+                log_gpu_memory_usage("After rollout generation", logger=logger)
+
+                output = self.rollout_sharding_manager.postprocess_data(output)
 
         output = output.to("cpu")
 
-        # clear kv cache
-        get_torch_device().empty_cache()
+        if self._rollout_generation_session_depth == 0:
+            # clear kv cache
+            get_torch_device().empty_cache()
         return output
 
 

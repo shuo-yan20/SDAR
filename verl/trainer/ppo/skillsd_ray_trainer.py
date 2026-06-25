@@ -61,6 +61,63 @@ class SkillSDRayTrainer(RLSDRayTrainer):
             return 0.0
         return self.sdl_lambda * (1.0 - step / self.sdl_warmdown_steps)
 
+    def _after_compute_advantage(self, batch: DataProto, metrics: dict) -> None:
+        # SkillSD keeps GRPO advantages unchanged. The SDL/SDAR auxiliary loss is
+        # computed inside dp_actor.update_policy().
+        response_mask = batch.batch["response_mask"]
+        student_log_probs = batch.batch["old_log_probs"]
+        teacher_lp = batch.batch["teacher_log_probs"]
+        delta_t = (teacher_lp - student_log_probs) * response_mask
+        current_sdl_lambda = self._get_sdl_lambda(self.global_steps)
+        metrics["skillsd/teacher_student_gap_mean"] = masked_mean(delta_t, response_mask).item()
+        metrics["skillsd/teacher_student_gap_std"] = masked_mean(delta_t ** 2, response_mask).sqrt().item()
+        metrics["skillsd/sdl_lambda"] = current_sdl_lambda
+
+        if os.environ.get("SAVE_SDAR_DEBUG", "0") == "1" and \
+                self.config.trainer.test_freq > 0 and \
+                self.global_steps % self.config.trainer.test_freq == 0:
+            save_dir = os.environ.get(
+                "SAVE_SDAR_DEBUG_DIR",
+                "outputs/sdar_debug"
+            )
+            os.makedirs(save_dir, exist_ok=True)
+            save_path = os.path.join(save_dir, f"step_{self.global_steps}.jsonl")
+
+            bs = response_mask.shape[0]
+            turn_steps = batch.non_tensor_batch.get("turn_step", np.zeros(bs, dtype=object))
+            traj_uids = batch.non_tensor_batch.get("traj_uid", np.array([""] * bs, dtype=object))
+            episode_rewards_arr = batch.non_tensor_batch.get("episode_rewards", np.zeros(bs, dtype=object))
+            episode_lengths_arr = batch.non_tensor_batch.get("episode_lengths", np.zeros(bs, dtype=object))
+            response_ids = batch.batch["responses"]
+
+            with open(save_path, "w") as f:
+                for i in range(bs):
+                    mask_i = response_mask[i].bool()
+                    valid_count = mask_i.sum().item()
+                    if valid_count == 0:
+                        continue
+                    token_ids_i = response_ids[i][mask_i].cpu().tolist()
+                    tokens_i = [self.tokenizer.decode([tid]) for tid in token_ids_i]
+                    gaps_i = delta_t[i][mask_i].cpu().tolist()
+                    teacher_lps_i = teacher_lp[i][mask_i].cpu().tolist()
+                    student_lps_i = student_log_probs[i][mask_i].cpu().tolist()
+
+                    record = {
+                        "global_step": self.global_steps,
+                        "sample_idx": i,
+                        "turn_step": int(turn_steps[i]),
+                        "traj_uid": str(traj_uids[i]),
+                        "episode_reward": float(episode_rewards_arr[i]),
+                        "episode_length": float(episode_lengths_arr[i]),
+                        "tokens": tokens_i,
+                        "token_ids": token_ids_i,
+                        "gaps": gaps_i,
+                        "teacher_log_probs": teacher_lps_i,
+                        "student_log_probs": student_lps_i,
+                    }
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            print(f"[SDAR Debug] Saved per-token gap data to {save_path} ({bs} samples)")
+
     def fit(self):
         """
         The training loop of SkillSD. Identical to RLSD except:
@@ -215,65 +272,7 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                             gigpo_similarity_thresh=self.config.algorithm.gigpo.similarity_thresh,
                         )
 
-                        # ---- SkillSD: Do NOT replace advantages ----
-                        # Advantages stay as standard GRPO sequence-level advantages.
-                        # The SDL loss is computed inside dp_actor.update_policy().
-
-                        # Log teacher-student gap metrics
-                        response_mask = batch.batch["response_mask"]
-                        student_log_probs = batch.batch["old_log_probs"]
-                        teacher_lp = batch.batch["teacher_log_probs"]
-                        delta_t = (teacher_lp - student_log_probs) * response_mask
-                        current_sdl_lambda = self._get_sdl_lambda(self.global_steps)
-                        metrics["skillsd/teacher_student_gap_mean"] = masked_mean(delta_t, response_mask).item()
-                        metrics["skillsd/teacher_student_gap_std"] = masked_mean(delta_t ** 2, response_mask).sqrt().item()
-                        metrics["skillsd/sdl_lambda"] = current_sdl_lambda
-
-                        # Save per-token gap data if SAVE_SDAR_DEBUG=1, at test_freq interval
-                        if os.environ.get("SAVE_SDAR_DEBUG", "0") == "1" and \
-                                self.config.trainer.test_freq > 0 and \
-                                self.global_steps % self.config.trainer.test_freq == 0:
-                            save_dir = os.environ.get(
-                                "SAVE_SDAR_DEBUG_DIR",
-                                "outputs/sdar_debug"
-                            )
-                            os.makedirs(save_dir, exist_ok=True)
-                            save_path = os.path.join(save_dir, f"step_{self.global_steps}.jsonl")
-
-                            bs = response_mask.shape[0]
-                            turn_steps = batch.non_tensor_batch.get("turn_step", np.zeros(bs, dtype=object))
-                            traj_uids = batch.non_tensor_batch.get("traj_uid", np.array([""] * bs, dtype=object))
-                            episode_rewards_arr = batch.non_tensor_batch.get("episode_rewards", np.zeros(bs, dtype=object))
-                            episode_lengths_arr = batch.non_tensor_batch.get("episode_lengths", np.zeros(bs, dtype=object))
-                            response_ids = batch.batch["responses"]
-
-                            with open(save_path, "w") as f:
-                                for i in range(bs):
-                                    mask_i = response_mask[i].bool()
-                                    valid_count = mask_i.sum().item()
-                                    if valid_count == 0:
-                                        continue
-                                    token_ids_i = response_ids[i][mask_i].cpu().tolist()
-                                    tokens_i = [self.tokenizer.decode([tid]) for tid in token_ids_i]
-                                    gaps_i = delta_t[i][mask_i].cpu().tolist()
-                                    teacher_lps_i = teacher_lp[i][mask_i].cpu().tolist()
-                                    student_lps_i = student_log_probs[i][mask_i].cpu().tolist()
-
-                                    record = {
-                                        "global_step": self.global_steps,
-                                        "sample_idx": i,
-                                        "turn_step": int(turn_steps[i]),
-                                        "traj_uid": str(traj_uids[i]),
-                                        "episode_reward": float(episode_rewards_arr[i]),
-                                        "episode_length": float(episode_lengths_arr[i]),
-                                        "tokens": tokens_i,
-                                        "token_ids": token_ids_i,
-                                        "gaps": gaps_i,
-                                        "teacher_log_probs": teacher_lps_i,
-                                        "student_log_probs": student_lps_i,
-                                    }
-                                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
-                            print(f"[SDAR Debug] Saved per-token gap data to {save_path} ({bs} samples)")
+                        self._after_compute_advantage(batch, metrics)
 
                     if self.use_critic:
                         with _timer("update_critic", timing_raw):
@@ -300,6 +299,15 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                                 scores=scores,
                                 reward_extra_infos_dict=reward_extra_infos_dict,
                                 dump_path=rollout_data_dir,
+                            )
+
+                    episode_rollout_data_dir = self.config.trainer.get("episode_rollout_data_dir", None)
+                    if episode_rollout_data_dir:
+                        with _timer("dump_episode_rollouts", timing_raw):
+                            self._dump_episode_rollouts(
+                                batch=batch,
+                                reward_extra_infos_dict=reward_extra_infos_dict,
+                                dump_path=episode_rollout_data_dir,
                             )
 
                     test_start_step = self.config.trainer.get("test_start_step", 0)
